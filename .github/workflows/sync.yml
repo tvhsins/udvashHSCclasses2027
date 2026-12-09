@@ -60,7 +60,7 @@ jobs:
           UDVASH_CATBOX_HASH: ${{ secrets.UDVASH_CATBOX_HASH }}
           UDVASH_CATBOX_ALBUM: ${{ secrets.UDVASH_CATBOX_ALBUM || 'tmi1je, yykgqr' }}
           UDVASH_GA_ID: ${{ secrets.UDVASH_GA_ID }}
-        run: python udvash_grabber.pyw cli sync --cloud-only --lang En --out-index index.html
+        run: python udvash_grabber.pyw cli sync --cloud-only --lang En --workers 2 --out-index index.html
 
       - name: Sanitize and save library.sqlite if changed
         run: |
@@ -87,4 +87,5 @@ jobs:
           fi
           git add index.html library.sqlite
           git commit -m "Sync classes, update index.html & library.sqlite [skip ci]"
+          git pull --rebase origin main
           git push
