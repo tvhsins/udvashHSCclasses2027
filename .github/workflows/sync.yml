@@ -1,0 +1,90 @@
+name: Sync Udvash Library & Update index.html
+
+on:
+  schedule:
+    # Daily at 03:00 AM Bangladesh Time (21:00 UTC)
+    - cron: "0 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: udvash-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check required secrets
+        env:
+          HAS_USER: ${{ secrets.UDVASH_USER != '' }}
+          HAS_PASS: ${{ secrets.UDVASH_PASS != '' }}
+        run: |
+          if [ "$HAS_USER" != "true" ] || [ "$HAS_PASS" != "true" ]; then
+            echo "::error::Missing required Actions secrets (UDVASH_USER, UDVASH_PASS)."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install requests beautifulsoup4
+
+      - name: Prepare working library database
+        run: |
+          mkdir -p /tmp/udvash_data
+          if [ -f library.sqlite ]; then
+            cp library.sqlite /tmp/udvash_data/library.sqlite
+            PRE_FP=$(python scripts/sanitize_db.py fingerprint library.sqlite)
+          else
+            PRE_FP=""
+          fi
+          echo "PRE_FP=$PRE_FP" >> "$GITHUB_ENV"
+
+      - name: Run cloud-only sync and export index.html
+        env:
+          UDVASH_DATA: /tmp/udvash_data
+          UDVASH_USER: ${{ secrets.UDVASH_USER }}
+          UDVASH_PASS: ${{ secrets.UDVASH_PASS }}
+          UDVASH_USER_2: ${{ secrets.UDVASH_USER_2 }}
+          UDVASH_PASS_2: ${{ secrets.UDVASH_PASS_2 }}
+          UDVASH_CATBOX_HASH: ${{ secrets.UDVASH_CATBOX_HASH }}
+          UDVASH_CATBOX_ALBUM: ${{ secrets.UDVASH_CATBOX_ALBUM || 'tmi1je, yykgqr' }}
+          UDVASH_GA_ID: ${{ secrets.UDVASH_GA_ID }}
+        run: python udvash_grabber.pyw cli sync --cloud-only --lang En --out-index index.html
+
+      - name: Sanitize and save library.sqlite if changed
+        run: |
+          python scripts/sanitize_db.py sanitize /tmp/udvash_data/library.sqlite /tmp/udvash_data/library.sanitized.sqlite
+          POST_FP=$(python scripts/sanitize_db.py fingerprint /tmp/udvash_data/library.sanitized.sqlite)
+          if [ "$POST_FP" != "$PRE_FP" ]; then
+            mv /tmp/udvash_data/library.sanitized.sqlite library.sqlite
+            echo "Sanitized library.sqlite updated ($POST_FP)."
+          else
+            echo "Library state unchanged; skipping library.sqlite update."
+          fi
+
+      - name: Clean temporary state
+        if: always()
+        run: rm -rf /tmp/udvash_data
+
+      - name: Commit and push updates
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- index.html library.sqlite; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git add index.html library.sqlite
+          git commit -m "Sync classes, update index.html & library.sqlite [skip ci]"
+          git push

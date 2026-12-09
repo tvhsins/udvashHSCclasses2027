@@ -1,0 +1,12 @@
+udvash_data/
+*.sqlite
+*.sqlite-*
+!/library.sqlite
+session*.json
+secrets.json
+state_key.txt
+Udvash Project/
+__pycache__/
+*.pyc
+*.log
+.env
