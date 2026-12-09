@@ -37,7 +37,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && pip install requests beautifulsoup4
+        run: python -m pip install --upgrade pip && pip install requests beautifulsoup4 pysocks
 
       - name: Prepare working library database
         run: |
@@ -49,6 +49,123 @@ jobs:
             PRE_FP=""
           fi
           echo "PRE_FP=$PRE_FP" >> "$GITHUB_ENV"
+
+      - name: Start Xray VLESS proxy for Catbox (optional)
+        env:
+          FREESOCKS_VLESS: ${{ secrets.FREESOCKS_VLESS }}
+        run: |
+          if [ -z "${FREESOCKS_VLESS:-}" ]; then
+            echo "FREESOCKS_VLESS not set; skipping Xray proxy."
+            exit 0
+          fi
+
+          curl -fsSL -L "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" -o /tmp/xray.zip
+          mkdir -p /tmp/xray_bin
+          unzip -q -o /tmp/xray.zip xray -d /tmp/xray_bin
+          chmod +x /tmp/xray_bin/xray
+
+          python - <<'PY'
+          import json, os
+          from urllib.parse import parse_qs, unquote, urlparse
+
+          uri = (os.environ.get("FREESOCKS_VLESS") or "").strip()
+          u = urlparse(uri)
+          if u.scheme.lower() != "vless" or not u.username or not u.hostname:
+              raise SystemExit("Invalid FREESOCKS_VLESS URI format.")
+
+          params = {k: v[-1] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+          net = (params.get("type") or "tcp").strip().lower()
+          sec = (params.get("security") or "none").strip().lower()
+          encryption = (params.get("encryption") or "none").strip()
+          flow = (params.get("flow") or "").strip()
+
+          user = {"id": unquote(u.username), "encryption": encryption}
+          if flow and net == "tcp":
+              user["flow"] = flow
+
+          stream = {"network": net, "security": sec}
+          if sec == "reality":
+              stream["realitySettings"] = {
+                  "serverName": (params.get("sni") or u.hostname).strip(),
+                  "fingerprint": (params.get("fp") or "chrome").strip(),
+                  "publicKey": (params.get("pbk") or "").strip(),
+                  "shortId": (params.get("sid") or "").strip(),
+                  "spiderX": unquote(params.get("spx") or "") or "/",
+              }
+          elif sec == "tls":
+              tls_cfg = {
+                  "serverName": (params.get("sni") or params.get("host") or u.hostname).strip(),
+                  "allowInsecure": (params.get("allowInsecure") or "").strip().lower() in ("1", "true"),
+              }
+              if params.get("fp"):
+                  tls_cfg["fingerprint"] = params["fp"].strip()
+              if params.get("alpn"):
+                  tls_cfg["alpn"] = [x.strip() for x in unquote(params["alpn"]).split(",") if x.strip()]
+              stream["tlsSettings"] = tls_cfg
+
+          if net == "ws":
+              ws_cfg = {"path": unquote(params.get("path") or "/") or "/"}
+              if params.get("host"):
+                  ws_cfg["headers"] = {"Host": params["host"].strip()}
+              stream["wsSettings"] = ws_cfg
+          elif net == "grpc":
+              grpc_cfg = {"serviceName": unquote(params.get("serviceName") or "")}
+              if params.get("mode"):
+                  grpc_cfg["multiMode"] = params["mode"].strip().lower() == "multi"
+              stream["grpcSettings"] = grpc_cfg
+
+          cfg = {
+              "log": {"loglevel": "warning"},
+              "inbounds": [
+                  {
+                      "tag": "socks",
+                      "listen": "127.0.0.1",
+                      "port": 10808,
+                      "protocol": "socks",
+                      "settings": {"udp": True},
+                  }
+              ],
+              "outbounds": [
+                  {
+                      "tag": "proxy",
+                      "protocol": "vless",
+                      "settings": {
+                          "vnext": [
+                              {
+                                  "address": u.hostname,
+                                  "port": u.port or 443,
+                                  "users": [user],
+                              }
+                          ]
+                      },
+                      "streamSettings": stream,
+                  }
+              ],
+          }
+          with open("/tmp/xray.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f)
+          os.chmod("/tmp/xray.json", 0o600)
+          print(f"Generated /tmp/xray.json (network={net}, security={sec}, port={u.port or 443})")
+          PY
+
+          nohup /tmp/xray_bin/xray run -c /tmp/xray.json >/tmp/xray.log 2>&1 &
+          echo $! > /tmp/xray.pid
+
+          for i in $(seq 1 20); do
+            if python -c "import socket; s=socket.create_connection(('127.0.0.1', 10808), 1); s.close()" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          if ! curl -fsS --max-time 20 --socks5-hostname 127.0.0.1:10808 https://catbox.moe/ -o /dev/null; then
+            echo "::error::Xray SOCKS5 tunnel failed verification against catbox.moe."
+            cat /tmp/xray.log || true
+            exit 1
+          fi
+
+          echo "Xray SOCKS5 tunnel verified on 127.0.0.1:10808."
+          echo "UDVASH_CATBOX_PROXY=socks5h://127.0.0.1:10808" >> "$GITHUB_ENV"
 
       - name: Run cloud-only sync and export index.html
         env:
@@ -73,9 +190,14 @@ jobs:
             echo "Library state unchanged; skipping library.sqlite update."
           fi
 
-      - name: Clean temporary state
+      - name: Clean temporary state and stop Xray
         if: always()
-        run: rm -rf /tmp/udvash_data
+        run: |
+          if [ -f /tmp/xray.pid ]; then
+            kill "$(cat /tmp/xray.pid)" 2>/dev/null || true
+          fi
+          pkill -f "/tmp/xray_bin/xray" 2>/dev/null || true
+          rm -rf /tmp/udvash_data /tmp/xray.json /tmp/xray.zip /tmp/xray.pid /tmp/xray.log /tmp/xray_bin
 
       - name: Commit and push updates
         run: |

@@ -2341,6 +2341,11 @@ class DownloadManager:
         ad = HTTPAdapter(pool_connections=8, pool_maxsize=16)
         self.http.mount("https://", ad)
         self.http.mount("http://", ad)
+        self.catbox_http = requests.Session()
+        cb_ad = HTTPAdapter(pool_connections=8, pool_maxsize=16)
+        self.catbox_http.mount("https://", cb_ad)
+        self.catbox_http.mount("http://", cb_ad)
+        self._logged_catbox_proxy = ""
         self.apply_net()
 
     @staticmethod
@@ -2357,6 +2362,19 @@ class DownloadManager:
             self.http.headers.pop("Referer", None)
         self.http.verify = cfg.verify_ssl
         self.http.proxies = ({"http": cfg.proxy, "https": cfg.proxy} if cfg.proxy else {})
+
+        # Dedicated Catbox session: honors UDVASH_CATBOX_PROXY env var without affecting Udvash portal/R2 traffic
+        self.catbox_http.headers.update({"User-Agent": cfg.user_agent, "Accept-Encoding": "identity"})
+        self.catbox_http.headers.pop("Referer", None)
+        self.catbox_http.verify = cfg.verify_ssl
+        cb_env_proxy = (os.environ.get("UDVASH_CATBOX_PROXY") or "").strip()
+        cb_proxy = cb_env_proxy or cfg.proxy
+        self.catbox_http.proxies = ({"http": cb_proxy, "https": cb_proxy} if cb_proxy else {})
+        if cb_env_proxy and self._logged_catbox_proxy != cb_env_proxy:
+            self._logged_catbox_proxy = cb_env_proxy
+            p_disp = urlparse(cb_env_proxy)
+            safe_disp = f"{p_disp.scheme}://{p_disp.hostname}:{p_disp.port}" if p_disp.hostname else "configured"
+            log.info("☁ Catbox requests routed via UDVASH_CATBOX_PROXY (%s)", safe_disp)
 
     # -- planning
     def plan(self, rids):
@@ -2801,11 +2819,13 @@ class DownloadManager:
             ctl.check(window=True)
             pos = part.stat().st_size if part.exists() else 0
             headers = {"Range": f"bytes={pos}-"} if pos else {}
-            if "catbox.moe" in (urlparse(url).netloc or "").lower():
+            is_catbox = "catbox.moe" in (urlparse(url).netloc or "").lower()
+            if is_catbox:
                 headers["Referer"] = None
+            sess = self.catbox_http if is_catbox else self.http
             try:
-                with self.http.get(url, stream=True, headers=headers, allow_redirects=True,
-                                   timeout=(cfg.connect_timeout, cfg.read_timeout)) as r:
+                with sess.get(url, stream=True, headers=headers, allow_redirects=True,
+                              timeout=(cfg.connect_timeout, cfg.read_timeout)) as r:
                     sc = r.status_code
                     if sc in (401, 403):
                         raise ExpiredURL(f"HTTP {sc}")
@@ -2961,7 +2981,7 @@ class DownloadManager:
                 self._catbox_sleep(d, stop_ev)
             self._check_catbox(stop_ev, ignore_stop=(settle and i == 0))
             try:
-                with self.http.get(
+                with self.catbox_http.get(
                     url,
                     headers={"Referer": None, "Connection": "close", "Range": f"bytes={sz - n}-{sz - 1}"},
                     stream=True,
@@ -3022,7 +3042,7 @@ class DownloadManager:
             for start in range(0, len(clean), 25):
                 chunk = clean[start:start + 25]
                 try:
-                    self.http.post(
+                    self.catbox_http.post(
                         CATBOX_API,
                         files={
                             "reqtype": (None, "deletefiles"),
@@ -3045,7 +3065,7 @@ class DownloadManager:
             for start in range(0, len(clean), 25):
                 chunk = clean[start:start + 25]
                 try:
-                    self.http.post(
+                    self.catbox_http.post(
                         CATBOX_API,
                         files={
                             "reqtype": (None, "removefromalbum"),
@@ -3073,7 +3093,7 @@ class DownloadManager:
             return self._album_files_cache[short]
         self._check_catbox(stop_ev, ignore_stop=ignore_stop)
         try:
-            r = self.http.get(
+            r = self.catbox_http.get(
                 f"https://catbox.moe/c/{short}",
                 headers={"Referer": None, "Connection": "close"},
                 timeout=(self.e.cfg.connect_timeout, 30),
@@ -3119,7 +3139,7 @@ class DownloadManager:
                 on_status(f"☁ Uploading ({attempt + 1}/{tries})" if attempt else "☁ Uploading")
             try:
                 with open(winpath(path), "rb") as f:
-                    r = self.http.post(
+                    r = self.catbox_http.post(
                         CATBOX_API,
                         data=data,
                         files={"fileToUpload": (path.name, f, mime)},
@@ -3266,7 +3286,7 @@ class DownloadManager:
         for attempt in range(tries):
             self._check_catbox(stop_ev, ignore_stop=ignore_stop)
             try:
-                r = self.http.post(
+                r = self.catbox_http.post(
                     CATBOX_API,
                     files={k: (None, v) for k, v in fields.items()},
                     headers={"Referer": None},
